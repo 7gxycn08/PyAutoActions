@@ -2,7 +2,7 @@ from PySide6.QtWidgets import (QMenu, QSystemTrayIcon, QApplication, QVBoxLayout
                                QPushButton, QFileDialog, QMainWindow, QWidget, QMessageBox, QHBoxLayout,
                                QListWidgetItem, QSizePolicy, QInputDialog)
 from PySide6.QtGui import QIcon, QAction, QPixmap, QImage, QActionGroup, QMouseEvent
-from PySide6.QtCore import QCoreApplication, QSettings, Qt, QSize, Signal, QThread, QEvent
+from PySide6.QtCore import QCoreApplication, QSettings, Qt, QSize, Signal, QThread, QEvent, QTimer
 from pathlib import Path
 from PIL import Image, ImageFile
 from icoextract import IconExtractor
@@ -28,9 +28,12 @@ import subprocess
 import winsound
 import psutil
 
+
 KERNEL_32 = ctypes.WinDLL("kernel32")
 USER_32 = ctypes.WinDLL("user32")
 SHELL_32 = ctypes.WinDLL("shell32")
+WND_ENUM_PROC = ctypes.WINFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p)
+_STATE = {"target": "", "hwnd": None}
 
 
 class ProcessCheckEntry32(ctypes.Structure):
@@ -93,6 +96,66 @@ class ProcessMonitor(QWidget):
         self.is_hdr_running = self.hdr_switch.GetGlobalHDRState
         self.is_hdr_running.restype = ctypes.c_bool
 
+    # noinspection PyMethodMayBeStatic
+    def _get_process_name(self, pid):
+        """Return lowercase process name for a PID, or None on failure."""
+        process_query_limited_information = 0x1000
+        handle = KERNEL_32.OpenProcess(process_query_limited_information, False, pid)
+        if not handle:
+            return None
+        try:
+            buf = ctypes.create_unicode_buffer(260)
+            size = ctypes.c_ulong(260)
+            if KERNEL_32.QueryFullProcessImageNameW(handle, 0, buf, ctypes.byref(size)):
+                # Ensure the buffer is null-terminated and convert to string safely
+                return os.path.basename(buf.value).lower()
+        finally:
+            KERNEL_32.CloseHandle(handle)
+        return None
+
+    # noinspection PyMethodMayBeStatic
+    def _enum_callback(self, hwnd, _):
+        """
+        _ = lparam
+        Callback for EnumWindows.
+        hwnd: c_void_p (window handle)
+        lparam: c_void_p (unused in this case)
+        Returns: 1 (True) to continue, 0 (False) to stop.
+        """
+
+        # Check if window is visible
+        if not USER_32.IsWindowVisible(hwnd):
+            return 1  # Continue enumeration
+
+        pid = ctypes.c_ulong()
+        USER_32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+
+        proc_name = self._get_process_name(pid.value)
+        if proc_name and os.path.splitext(proc_name)[0] == _STATE["target"]:
+            _STATE["hwnd"] = hwnd
+            return 0  # Stop enumeration — found it.
+
+        return 1  # Continue enumeration
+
+    def bring_to_foreground(self, exe_name: str) -> bool:
+        _STATE["target"] = os.path.splitext(exe_name.lower())[0]
+        _STATE["hwnd"] = None
+
+        # Wrap the callback properly and keep a reference to prevent GC
+        callback = WND_ENUM_PROC(self._enum_callback)
+
+        # Call EnumWindows
+        # Note: The second argument to EnumWindows is lParam, which we pass as 0 (None)
+        USER_32.EnumWindows(callback, None)
+
+        hwnd = _STATE["hwnd"]
+        if hwnd is None:
+            return False
+
+        USER_32.ShowWindow(hwnd, 9)  # SW_RESTORE
+        USER_32.SetForegroundWindow(hwnd)
+        return True
+
     @staticmethod
     def get_appdata_path(filename):
         appdata_dir = os.environ['APPDATA']
@@ -103,6 +166,10 @@ class ProcessMonitor(QWidget):
             os.makedirs(full_path)
 
         return os.path.join(full_path, filename)
+
+    def hdr_state(self):
+        self.is_hdr_running = self.hdr_switch.GetGlobalHDRState()
+        return self.is_hdr_running
 
     def process_monitor(self):
         while not self.shutting_down:
@@ -117,18 +184,23 @@ class ProcessMonitor(QWidget):
                     if not self.found_process:
                         self.process_thread.run = self.process_check
                         self.process_thread.start()
+
                     else:
                         if not self.is_process_running(self.main_process):
                             self.found_process = False
                             self.manual_hdr = False
                             if self.reverse_toggle == "HDR To SDR":
-                                self.toggle_hdr(True)  # Enable HDR when process exits
-                                if self.noti_state:
-                                    self.notification.emit(True)
+                                status = self.hdr_state()
+                                if not status:
+                                    self.toggle_hdr(True)  # Enable HDR when process exits
+                                    if self.noti_state:
+                                        self.notification.emit(True)
                             else:
-                                self.toggle_hdr(False)  # Disable HDR when process exits if "SDR To HDR"
-                                if self.noti_state:
-                                    self.notification.emit(False)
+                                status = self.hdr_state()
+                                if status:
+                                    self.toggle_hdr(False)  # Disable HDR when process exits if "SDR To HDR"
+                                    if self.noti_state:
+                                        self.notification.emit(False)
 
                     # Add delay based on self.delay value
                     if self.delay == "High":
@@ -154,20 +226,23 @@ class ProcessMonitor(QWidget):
                     if self.reverse_toggle == "SDR To HDR":
                         self.found_process = True
                         self.main_process = base_process
-                        self.toggle_hdr(True)  # Enable HDR at process launch
+                        status = self.hdr_state()
+                        if not status:
+                            self.toggle_hdr(True)  # Enable HDR at process launch
 
-                        if self.noti_state:
-                            self.notification.emit(True)
-                        break
+                            if self.noti_state:
+                                self.notification.emit(True)
+                            break
 
                     elif self.reverse_toggle == "HDR To SDR":
                         self.found_process = True
                         self.main_process = base_process
-                        self.toggle_hdr(False)  # Disable HDR at process launch
-
-                        if self.noti_state:
-                            self.notification.emit(False)
-                        break
+                        status = self.hdr_state()
+                        if status:
+                            self.toggle_hdr(False)  # Disable HDR at process launch
+                            if self.noti_state:
+                                self.notification.emit(False)
+                            break
 
         except Exception as e:
             self.shutting_down = True
@@ -192,6 +267,47 @@ class ProcessMonitor(QWidget):
             if radio.kind == RadioKind.BLUETOOTH:
                 if radio.state == RadioState.ON:
                     await radio.set_state_async(RadioState.OFF)
+    def handle_features(self, enable):
+        if enable:
+            QTimer.singleShot(7000, lambda: self.bring_to_foreground(self.main_process))
+        if self.reverse_toggle == "SDR To HDR":
+            if self.check_start_script() is True and enable is True:
+                start_path = self.get_start_script_from_json()
+                self.script_thread.run = lambda: self.run_script(start_path)
+                self.script_thread.start()
+            if self.bluetooth_flag is True and enable is True:
+                asyncio.run(self.bluetooth_on())
+            if self.bluetooth_flag is True and enable is False:
+                asyncio.run(self.bluetooth_off())
+            if self.mouse_flag is True and enable is True:
+                self.mouse_block_thread.run = block_mouse
+                self.mouse_block_thread.start()
+            if self.mouse_flag is True and enable is False:
+                MouseBlock.mouse_brake_flag = True
+                self.mouse_block_thread.wait()
+            if self.check_stop_script() is True and enable is False:
+                stop_path = self.get_stop_script_from_json()
+                self.script_thread.run = lambda: self.run_script(stop_path)
+                self.script_thread.start()
+        if self.reverse_toggle == "HDR To SDR":
+            if self.check_start_script() is True and enable is False:
+                start_path = self.get_start_script_from_json()
+                self.script_thread.run = lambda: self.run_script(start_path)
+                self.script_thread.start()
+            if self.bluetooth_flag is True and enable is False:
+                asyncio.run(self.bluetooth_on())
+            if self.bluetooth_flag is True and enable is True:
+                asyncio.run(self.bluetooth_off())
+            if self.mouse_flag is True and enable is False:
+                self.mouse_block_thread.run = block_mouse
+                self.mouse_block_thread.start()
+            if self.mouse_flag is True and enable is True:
+                MouseBlock.mouse_brake_flag = True
+                self.mouse_block_thread.wait()
+            if self.check_stop_script() is True and enable is True:
+                stop_path = self.get_stop_script_from_json()
+                self.script_thread.run = lambda: self.run_script(stop_path)
+                self.script_thread.start()
 
     def toggle_hdr(self, enable):
         try:
@@ -208,46 +324,15 @@ class ProcessMonitor(QWidget):
                         self.switch_back_refresh_rate()
 
             if self.primary_monitor:
-                self.SetPrimaryHDRState(enable)
-                if self.check_start_script() is True and enable is True:
-                    start_path = self.get_start_script_from_json()
-                    self.script_thread.run = lambda: self.run_script(start_path)
-                    self.script_thread.start()
-                if self.bluetooth_flag is True and enable is True:
-                    asyncio.run(self.bluetooth_on())
-                if self.bluetooth_flag is True and enable is False:
-                    asyncio.run(self.bluetooth_off())
-                if self.mouse_flag is True and enable is True:
-                    self.mouse_block_thread.run = block_mouse
-                    self.mouse_block_thread.start()
-                if self.mouse_flag is True and enable is False:
-                    MouseBlock.mouse_brake_flag = True
-                    self.mouse_block_thread.wait()
-                if self.check_stop_script() is True and enable is False:
-                    stop_path = self.get_stop_script_from_json()
-                    self.script_thread.run = lambda: self.run_script(stop_path)
-                    self.script_thread.start()
-
+                status = self.hdr_state()
+                if status != enable:
+                    self.SetPrimaryHDRState(enable)
+                self.handle_features(enable)
             else:
-                self.SetGlobalHDRState(enable)
-                if self.check_start_script() is True and enable is True:
-                    start_path = self.get_start_script_from_json()
-                    self.script_thread.run = lambda: self.run_script(start_path)
-                    self.script_thread.start()
-                if self.bluetooth_flag is True and enable is True:
-                    asyncio.run(self.bluetooth_on())
-                if self.bluetooth_flag is True and enable is False:
-                    asyncio.run(self.bluetooth_off())
-                if self.mouse_flag is True and enable is True:
-                    self.mouse_block_thread.run = block_mouse
-                    self.mouse_block_thread.start()
-                if self.mouse_flag is True and enable is False:
-                    MouseBlock.mouse_brake_flag = True
-                    self.mouse_block_thread.wait()
-                if self.check_stop_script() is True and enable is False:
-                    stop_path = self.get_stop_script_from_json()
-                    self.script_thread.run = lambda: self.run_script(stop_path)
-                    self.script_thread.start()
+                status = self.hdr_state()
+                if status != enable:
+                    self.SetGlobalHDRState(enable)
+                self.handle_features(enable)
 
         except Exception as e:
             self.exception_msg = f"toggle_hdr: {e}"
@@ -467,7 +552,7 @@ class MainWindow(QMainWindow):
         self.language_config.read(r"Resources/ui/text.ini")
 
         self.current_version = 150  # Version Checking Number.
-        self.setWindowTitle("PyAutoActions v1.5.0")
+        self.setWindowTitle("PyAutoActions v1.5.1")
         self.setWindowIcon(QIcon(os.path.abspath(r"Resources\main.ico")))
         self.setGeometry(100, 100, 600, 400)
 
@@ -1485,11 +1570,15 @@ class MainWindow(QMainWindow):
 
                 if self.monitor.noti_state:
                     if self.reverse_status == "HDR To SDR":
-                        self.show_notification(False)
-                        self.monitor.toggle_hdr(False)
+                        status = self.monitor.hdr_state()
+                        if status:
+                            self.show_notification(False)
+                            self.monitor.toggle_hdr(False)
                     else:
-                        self.show_notification(True)
-                        self.monitor.toggle_hdr(True)
+                        status = self.monitor.hdr_state()
+                        if not status:
+                            self.show_notification(True)
+                            self.monitor.toggle_hdr(True)
 
                 command_exists = self.get_command_arg(os.path.basename(path))
                 if not command_exists:
