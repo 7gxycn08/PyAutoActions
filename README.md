@@ -54,9 +54,11 @@ Alternatively you can install and update via [Windows Package Manager (Winget)](
 
 ## Latest Changes
 
-- Added enable bluetooth at game/app start and disable upon exit under File menu (for bluetooth controllers/headphones etc).
-- Added disable mouse globally toggle at game/app start and enable upon exit under File menu. 
-- Updated Python to v3.14.7
+- Fixed issue where processes stay in the background at launch requiring user to alt-tab.
+- Fixed hdr to sdr mode blocking mouse etc and running other enabled features... when going back to hdr at process exit.
+- Added additional global hdr state checks before switching so notifications better reflect hdr state.
+- Updated libraries.
+- Updated Python to v3.14.11
 
 ## Contributing
 
