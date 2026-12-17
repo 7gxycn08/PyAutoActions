@@ -551,8 +551,8 @@ class MainWindow(QMainWindow):
         self.language_config = configparser.ConfigParser()
         self.language_config.read(r"Resources/ui/text.ini")
 
-        self.current_version = 150  # Version Checking Number.
-        self.setWindowTitle("PyAutoActions v1.5.1")
+        self.current_version = 152  # Version Checking Number.
+        self.setWindowTitle("PyAutoActions v1.5.2")
         self.setWindowIcon(QIcon(os.path.abspath(r"Resources\main.ico")))
         self.setGeometry(100, 100, 600, 400)
 
